@@ -22,8 +22,8 @@ async fn main() {
 
 async fn run(stage: &mut i32) -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let [_, mode, ip, port, pairing_path, udid, bundle, rest @ ..] = args.as_slice() else {
-        return Err("Expected mode, address, port, pairing record, UDID, and bundle".into());
+    let [_, mode, ip, port, pairing_path, pairing_host, udid, bundle, rest @ ..] = args.as_slice() else {
+        return Err("Expected mode, address, port, pairing record, pairing host, UDID, and bundle".into());
     };
     let package = match (mode.as_str(), rest) {
         ("inventory", []) => None,
@@ -32,7 +32,7 @@ async fn run(stage: &mut i32) -> Result<()> {
     };
     let mut pairing = RpPairingFile::read_from_file(pairing_path).await?;
     let socket = tokio::net::TcpStream::connect((ip.as_str(), port.parse::<u16>()?)).await?;
-    let mut remote = RemotePairingClient::new(RpPairingSocket::new(socket), "kids-signing", &mut pairing);
+    let mut remote = RemotePairingClient::new(RpPairingSocket::new(socket), pairing_host, &mut pairing);
     let (mut handle, mut handshake) = remote.start_tunnel(ip).await?;
     if handshake.properties.get("UniqueDeviceID").and_then(|v| v.as_string()) != Some(udid) {
         return Err("Wrong iPhone".into());

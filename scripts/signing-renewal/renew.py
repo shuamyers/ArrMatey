@@ -20,14 +20,9 @@ import inspect_package as verifier
 from morning_probe import HAClient, ProbeError, calendar_guard
 from renew_signing import atomic_json
 
-WORK = Path('/var/lib/arrmada-renewal')
+WORK = Path(os.environ.get('STATE_DIRECTORY', '/var/lib/arrmada-renewal'))
 STATE = WORK / 'status.json'
-CONFIG = Path('/etc/arrmada-renewal.json')
-SIGNER = Path('/var/lib/kids-signing')
-LOCK = Path('/var/lib/kids-renewal/renewal.lock')
-HA_TOKEN = Path('/etc/kids-signing/ha-token')
-APPLE_ROOTS = Path('/opt/iptv-phone-signing/apple-roots.pem')
-HELPER = '/opt/arrmada-renewal/arrmada-phone-device'
+CONFIG = Path(os.environ.get('ARRMADA_RENEWAL_CONFIG', '/etc/arrmada-renewal.json'))
 RENEW_BEFORE = timedelta(hours=120)
 
 
@@ -81,9 +76,9 @@ def package_info(ipa):
         return info['CFBundleVersion'], plistlib.loads(parts[5][8:])
 
 
-def api(route):
+def api(config, route):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open('http://127.0.0.1:5533/api/' + route, timeout=8) as response:
+    with opener.open(config['signer_api'].rstrip('/') + '/' + route, timeout=8) as response:
         raw = response.read(1024 * 1024 + 1)
     if len(raw) > 1024 * 1024:
         raise ValueError('Signer response exceeded limit')
@@ -91,16 +86,16 @@ def api(route):
 
 
 def phone(config, upgrade=None):
-    paired = [d for d in api('devices') if d.get('udid') == config['udid'] and d.get('status') == 'paired']
+    paired = [d for d in api(config, 'devices') if d.get('udid') == config['udid'] and d.get('status') == 'paired']
     if len(paired) != 1 or not paired[0].get('port'):
         raise Deferred('Paired iPhone is unavailable')
     address, port = paired[0]['ip'], int(paired[0]['port'])
     if not ipaddress.ip_address(address).is_private or not 1 <= port <= 65535:
         raise ValueError('Unexpected paired iPhone address')
     identity = config['udid'], config['bundle_id']
-    pairing = SIGNER / 'PlumeImpactor/pairing_files' / (identity[0] + '.plist')
+    pairing = Path(config['pairing_directory']) / (identity[0] + '.plist')
     result = subprocess.run(
-        [HELPER, 'upgrade' if upgrade else 'inventory', address, str(port), str(pairing),
+        [config['device_helper'], 'upgrade' if upgrade else 'inventory', address, str(port), str(pairing), config['pairing_host'],
          *identity, *(upgrade or ())], capture_output=True, timeout=180 if upgrade else 55,
     )
     if result.returncode:
@@ -119,12 +114,13 @@ def phone(config, upgrade=None):
 
 
 def sign(ipa, config):
-    accounts = api('accounts')
+    accounts = api(config, 'accounts')
     matches = [a for a in accounts.values() if a.get('team_id') == config['team_id']]
     if len(matches) != 1:
         raise SigningFailed('Expected Apple signing account is unavailable')
-    user = pwd.getpwnam('kidssigning')
-    with tempfile.TemporaryDirectory(prefix='arrmada-', dir=SIGNER/'renewal') as folder:
+    user = pwd.getpwnam(config['signer_user'])
+    signer = Path(config['signer_home'])
+    with tempfile.TemporaryDirectory(prefix='arrmada-', dir=signer/'renewal') as folder:
         directory = Path(folder)
         os.chown(directory, user.pw_uid, user.pw_gid)
         source, target = directory/'release.ipa', directory/'candidate.ipa'
@@ -133,8 +129,8 @@ def sign(ipa, config):
         with (WORK/'signing.log').open('w') as log:
             try:
                 result = subprocess.run(
-                    ['/usr/sbin/runuser', '-u', user.pw_name, '--', '/usr/bin/env', 'HOME=' + str(SIGNER),
-                     '/usr/local/bin/plumesign', 'sign', '--apple-id', '-u', matches[0]['email'],
+                    ['/usr/sbin/runuser', '-u', user.pw_name, '--', '/usr/bin/env', 'HOME=' + str(signer),
+                     config['signer_executable'], 'sign', '--apple-id', '-u', matches[0]['email'],
                      '--udid', config['udid'], '--custom-identifier', config['bundle_id'],
                      '--custom-name', 'Arrmada', '-p', str(source), '-o', str(target)],
                     stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, timeout=240,
@@ -173,7 +169,7 @@ def stage(ipa, mac_inventory, state, config):
     manifest = {'build_version': build, 'entitlements': entitlements, 'sha256': digest(ipa)}
     frozen = WORK / (manifest['sha256'] + '.ipa')
     shutil.copyfile(ipa, frozen)
-    meta = verifier.inspect_package(frozen, manifest, APPLE_ROOTS)
+    meta = verifier.inspect_package(frozen, manifest, Path(config['apple_roots']))
     independent = json.loads(mac_inventory.read_text())
     app, = independent['result']['apps']
     installed = phone(config)
@@ -192,7 +188,7 @@ def renew(state, config, dry_run):
         return 'not_due'
     if not dry_run:
         # Use the same calendar protection as the existing iPhone renewal.
-        client = HAClient(HA_TOKEN.read_text().strip())
+        client = HAClient(Path(config['calendar_token_file']).read_text().strip())
         check_calendar(client)
     manifest = state['manifest']
     ipa = WORK / (manifest['sha256'] + '.ipa')
@@ -221,7 +217,7 @@ def renew(state, config, dry_run):
         if package_info(package)[0] != manifest['build_version']:
             raise ValueError('Unexpected signed build')
         verifier.compare_payload(package, ipa)
-        meta = verifier.inspect_package(package, manifest, APPLE_ROOTS)
+        meta = verifier.inspect_package(package, manifest, Path(config['apple_roots']))
         if datetime.fromisoformat(meta['expires_at']) <= expiry + timedelta(hours=12):
             raise ValueError('Signing did not extend the installed expiry by at least 12 hours')
         candidate = {'meta': meta, 'sha256': digest(package)}
@@ -254,7 +250,8 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     WORK.mkdir(mode=0o700, exist_ok=True)
-    with (WORK/'renewal.lock').open('a') as local, LOCK.open('a') as shared:
+    config = configuration()
+    with (WORK/'renewal.lock').open('a') as local, Path(config['shared_lock']).open('a') as shared:
         try:
             fcntl.flock(local, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(shared, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -262,7 +259,6 @@ def main():
             print('Another signing job is running')
             return
         state = json.loads(STATE.read_text()) if STATE.exists() else {}
-        config = configuration()
         if args.stage:
             stage(*args.stage, state, config)
             print('Reviewed Arrmada release staged')

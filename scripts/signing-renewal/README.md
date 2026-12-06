@@ -15,13 +15,19 @@ an in-place upgrade. Afterward, it checks the installation path and saved-prefer
 
 1. Build the device helper with `cargo build --locked --release --target x86_64-unknown-linux-musl`
    from `device-helper`. Install it and `renew.py` in `/opt/arrmada-renewal`, owned by root.
-2. Create root-only `/etc/arrmada-renewal.json` with string fields `bundle_id`, `team_id`, and
-   `udid` from the existing private app and device configuration. Add a `keychain_groups` array
-   matching the effective access groups of the previously reviewed app. The installed IPTV phone tooling
-   provides the calendar, atomic state-write and package verification modules on the service's
-   `PYTHONPATH`.
-3. Install the service and timer in `/etc/systemd/system` and reload systemd. Stage a reviewed release
-   before enabling the timer.
+2. Create root-only `/etc/arrmada-renewal.json` using the existing signer and iPhone pairing.
+
+   | Fields | Value |
+   | --- | --- |
+   | `bundle_id`, `team_id`, `udid`, `keychain_groups` | Private app and iPhone identity, with the reviewed effective Keychain groups as an array |
+   | `pairing_directory`, `pairing_host`, `device_helper` | The existing pairing directory and host label, and the path to the built helper |
+   | `signer_api`, `signer_user`, `signer_home`, `signer_executable`, `shared_lock` | Local signer API base, runtime account, state directory, CLI, and shared renewal lock |
+   | `apple_roots`, `calendar_token_file` | Apple trust bundle and the path to the existing calendar credential |
+
+3. Install the service and timer in `/etc/systemd/system`. In a private service drop-in, set
+   `PYTHONPATH` to the existing calendar, state-write and IPA verification modules, add the existing
+   signer service dependency, and allow writes to the signer state directory and shared lock.
+   Reload systemd and stage a reviewed release before enabling the timer.
 
 ## Stage a reviewed release
 
@@ -30,7 +36,7 @@ After verifying and installing a new signed IPA in place, capture fresh Mac inve
 IPA and inventory to the signing server with owner-only access. Run as root:
 
 ```sh
-export PYTHONPATH=/opt/iptv-phone-signing/lib:/opt/iptv-phone-signing
+export PYTHONPATH=/path/to/existing/signing/modules
 python3 /opt/arrmada-renewal/renew.py --stage /path/to/reviewed.ipa /path/to/mac-inventory.json
 python3 /opt/arrmada-renewal/renew.py --check
 systemctl enable --now arrmada-renewal.timer

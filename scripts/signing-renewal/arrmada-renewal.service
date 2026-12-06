@@ -1,18 +1,18 @@
 [Unit]
 Description=Guarded Arrmada iPhone signing renewal
-After=network-online.target kids-signing.service
-Wants=network-online.target kids-signing.service
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=oneshot
-Environment=PYTHONPATH=/opt/iptv-phone-signing/lib:/opt/iptv-phone-signing
 Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/usr/bin/python3 /opt/arrmada-renewal/renew.py
+StateDirectory=arrmada-renewal
+StateDirectoryMode=0700
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=strict
-ReadWritePaths=/var/lib/arrmada-renewal /var/lib/kids-signing /var/lib/kids-renewal/renewal.lock
 CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_DAC_OVERRIDE
 TimeoutStartSec=600
