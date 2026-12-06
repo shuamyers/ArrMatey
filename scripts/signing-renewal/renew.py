@@ -166,7 +166,7 @@ def stage(ipa, mac_inventory, state, config):
     build, entitlements = package_info(ipa)
     allowed = f"{config['team_id']}.{config['bundle_id']}"
     if (entitlements.get('application-identifier') != allowed
-            or verifier.effective_entitlements(entitlements)['keychain-access-groups'] != [allowed]
+            or verifier.effective_entitlements(entitlements)['keychain-access-groups'] != config['keychain_groups']
             or state and verifier.effective_entitlements(state['manifest']['entitlements'])
             != verifier.effective_entitlements(entitlements)):
         raise ValueError('Unexpected Arrmada or Keychain identity')
