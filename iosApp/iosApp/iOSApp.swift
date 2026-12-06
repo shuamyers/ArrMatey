@@ -1,5 +1,6 @@
 import SwiftUI
 import Shared
+import UIKit
 import UserNotifications
 
 @main
@@ -9,6 +10,7 @@ struct iOSApp: App {
     @StateObject private var navigationManager = NavigationManager()
 
     init() {
+        ArrmadaRenewalStatus.markBackgrounded(false)
         KoinHelperKt.doInitKoin()
         ArrmadaSeed.runIfNeeded()
         LoggingHelperKt.doInitLogging()
@@ -27,6 +29,12 @@ struct iOSApp: App {
                 .environmentObject(navigationManager)
                 .onAppear {
                     UNUserNotificationCenter.current().delegate = navigationManager
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                    ArrmadaRenewalStatus.markBackgrounded(false)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                    ArrmadaRenewalStatus.markBackgrounded(true)
                 }
                 .sheet(isPresented: Binding<Bool>(
                     get: { preferences.shouldShowReleaseNotes },

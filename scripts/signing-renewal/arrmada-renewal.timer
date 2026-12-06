@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly check for Arrmada iPhone signing renewal
+
+[Timer]
+OnCalendar=*-*-* *:47:00 Asia/Jerusalem
+RandomizedDelaySec=180
+Persistent=true
+
+[Install]
+WantedBy=timers.target

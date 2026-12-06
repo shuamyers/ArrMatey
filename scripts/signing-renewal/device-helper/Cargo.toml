@@ -1,0 +1,15 @@
+[package]
+name = "arrmada-phone-device"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+idevice = { git = "https://github.com/bitxeno/idevice", rev = "693474728ecb6a88371e2a2ee4ac015973c715e4", default-features = false, features = ["ring", "full"] }
+tokio = { version = "1", features = ["full"] }
+plist = "1.8"
+serde_json = "1"
+sha2 = "0.10"
+
+[profile.release]
+strip = true
+opt-level = "s"

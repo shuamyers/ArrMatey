@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Renew one reviewed Arrmada IPA using the existing home-server signer."""
+import argparse
+from datetime import datetime, timedelta, timezone
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import plistlib
+import pwd
+import shutil
+import subprocess
+import tempfile
+import urllib.request
+import zipfile
+
+import inspect_package as verifier
+from morning_probe import HAClient, ProbeError, calendar_guard
+from renew_signing import atomic_json
+
+WORK = Path('/var/lib/arrmada-renewal')
+STATE = WORK / 'status.json'
+CONFIG = Path('/etc/arrmada-renewal.json')
+SIGNER = Path('/var/lib/kids-signing')
+LOCK = Path('/var/lib/kids-renewal/renewal.lock')
+HA_TOKEN = Path('/etc/kids-signing/ha-token')
+APPLE_ROOTS = Path('/opt/iptv-phone-signing/apple-roots.pem')
+HELPER = '/opt/arrmada-renewal/arrmada-phone-device'
+RENEW_BEFORE = timedelta(hours=120)
+
+
+class Deferred(Exception):
+    """The next scheduled check can proceed when the phone becomes available."""
+
+
+class SigningFailed(Exception):
+    """Stop Apple attempts until an operator checks the private signer log."""
+
+
+def check_calendar(client):
+    try:
+        calendar_guard(client)
+    except ProbeError as error:
+        if str(error) in {f'Home Assistant returned HTTP {code}.' for code in (401, 403, 429)}:
+            raise SigningFailed(str(error)) from error
+        raise
+
+
+def digest(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def configuration():
+    config = json.loads(CONFIG.read_text())
+    verifier.BUNDLE = config['bundle_id']
+    verifier.TEAM = config['team_id']
+    verifier.UDID = config['udid']
+    verifier.PLATFORM = 'iOS'
+    return config
+
+
+def package_info(ipa):
+    with zipfile.ZipFile(ipa) as archive:
+        name, = (p for p in archive.namelist() if p.startswith('Payload/') and p.count('/') == 2
+                 and p.endswith('.app/Info.plist'))
+        info = plistlib.loads(archive.read(name))
+        if info['CFBundleDisplayName'] != 'Arrmada':
+            raise ValueError('Unexpected app name')
+        executable = name.removesuffix('Info.plist') + info['CFBundleExecutable']
+        parts = verifier.signature_parts(archive.read(executable))
+        return info['CFBundleVersion'], plistlib.loads(parts[5][8:])
+
+
+def api(route):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open('http://127.0.0.1:5533/api/' + route, timeout=8) as response:
+        raw = response.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError('Signer response exceeded limit')
+    return json.loads(raw)['data']
+
+
+def phone(config, upgrade=None):
+    paired = [d for d in api('devices') if d.get('udid') == config['udid'] and d.get('status') == 'paired']
+    if len(paired) != 1 or not paired[0].get('port'):
+        raise Deferred('Paired iPhone is unavailable')
+    address, port = paired[0]['ip'], int(paired[0]['port'])
+    if not ipaddress.ip_address(address).is_private or not 1 <= port <= 65535:
+        raise ValueError('Unexpected paired iPhone address')
+    identity = config['udid'], config['bundle_id']
+    pairing = SIGNER / 'PlumeImpactor/pairing_files' / (identity[0] + '.plist')
+    result = subprocess.run(
+        [HELPER, 'upgrade' if upgrade else 'inventory', address, str(port), str(pairing),
+         *identity, *(upgrade or ())], capture_output=True, timeout=180 if upgrade else 55,
+    )
+    if result.returncode:
+        (WORK / 'device-error.log').write_bytes(result.stderr[-4096:])
+        if upgrade and result.returncode == 3:
+            return None  # The device acknowledged the update. Verify via a fresh connection.
+        if not upgrade or result.returncode == 1:
+            raise Deferred('iPhone inventory or its background state is unavailable')
+        raise ValueError('iPhone did not confirm the upgrade')
+    data = json.loads(result.stdout)
+    if (data.get('udid'), data.get('bundle_id')) != identity or not all(
+            data.get(key) for key in ('build_version', 'bundle_path', 'container_path', 'preferences_sha256')
+    ):
+        raise ValueError('Incomplete iPhone inventory')
+    return data
+
+
+def sign(ipa, config):
+    accounts = api('accounts')
+    matches = [a for a in accounts.values() if a.get('team_id') == config['team_id']]
+    if len(matches) != 1:
+        raise SigningFailed('Expected Apple signing account is unavailable')
+    user = pwd.getpwnam('kidssigning')
+    with tempfile.TemporaryDirectory(prefix='arrmada-', dir=SIGNER/'renewal') as folder:
+        directory = Path(folder)
+        os.chown(directory, user.pw_uid, user.pw_gid)
+        source, target = directory/'release.ipa', directory/'candidate.ipa'
+        shutil.copyfile(ipa, source)
+        os.chown(source, user.pw_uid, user.pw_gid)
+        with (WORK/'signing.log').open('w') as log:
+            try:
+                result = subprocess.run(
+                    ['/usr/sbin/runuser', '-u', user.pw_name, '--', '/usr/bin/env', 'HOME=' + str(SIGNER),
+                     '/usr/local/bin/plumesign', 'sign', '--apple-id', '-u', matches[0]['email'],
+                     '--udid', config['udid'], '--custom-identifier', config['bundle_id'],
+                     '--custom-name', 'Arrmada', '-p', str(source), '-o', str(target)],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, timeout=240,
+                )
+            except subprocess.TimeoutExpired as error:
+                raise SigningFailed('Apple signing timed out. Inspect signing.log before resuming') from error
+        if result.returncode:
+            raise SigningFailed('Apple signing failed. Inspect signing.log before resuming')
+        temporary = WORK/'candidate.tmp'
+        with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as signed, temporary.open('wb') as output:
+            shutil.copyfileobj(signed, output)
+        temporary.replace(WORK/'candidate.ipa')
+    return WORK/'candidate.ipa'
+
+
+def same_install(left, right):
+    return all(left[key] == right[key] for key in ('build_version', 'bundle_path', 'container_path'))
+
+
+def background_guard(installed):
+    receipt = installed.get('lifecycle') or {}
+    if receipt.get('build') != installed['build_version'] or receipt.get('backgrounded') is not True:
+        raise Deferred('Open Arrmada once and return to the Home Screen before automatic renewal')
+
+
+def stage(ipa, mac_inventory, state, config):
+    if state.get('pending') or state.get('signing_blocked'):
+        raise ValueError('Resolve the previous renewal before staging a different release')
+    build, entitlements = package_info(ipa)
+    allowed = f"{config['team_id']}.{config['bundle_id']}"
+    if (entitlements.get('application-identifier') != allowed
+            or verifier.effective_entitlements(entitlements)['keychain-access-groups'] != [allowed]
+            or state and verifier.effective_entitlements(state['manifest']['entitlements'])
+            != verifier.effective_entitlements(entitlements)):
+        raise ValueError('Unexpected Arrmada or Keychain identity')
+    manifest = {'build_version': build, 'entitlements': entitlements, 'sha256': digest(ipa)}
+    frozen = WORK / (manifest['sha256'] + '.ipa')
+    shutil.copyfile(ipa, frozen)
+    meta = verifier.inspect_package(frozen, manifest, APPLE_ROOTS)
+    independent = json.loads(mac_inventory.read_text())
+    app, = independent['result']['apps']
+    installed = phone(config)
+    if (independent['info']['outcome'] != 'success' or app['bundleIdentifier'] != config['bundle_id']
+            or app['bundleVersion'] != build or installed['build_version'] != build
+            or app['url'].removeprefix('file://').rstrip('/') != installed['bundle_path']):
+        raise ValueError('The reviewed release does not match both iPhone inventories')
+    atomic_json(STATE, dict(manifest=manifest, installed=installed, **meta, last_result='staged'))
+
+
+def renew(state, config, dry_run):
+    if state.get('signing_blocked'):
+        raise SigningFailed(state['signing_blocked'])
+    expiry = datetime.fromisoformat(state['expires_at'])
+    if not dry_run and not state.get('pending') and expiry - now() > RENEW_BEFORE:
+        return 'not_due'
+    if not dry_run:
+        # Use the same calendar protection as the existing iPhone renewal.
+        client = HAClient(HA_TOKEN.read_text().strip())
+        check_calendar(client)
+    manifest = state['manifest']
+    ipa = WORK / (manifest['sha256'] + '.ipa')
+    if digest(ipa) != manifest['sha256']:
+        raise ValueError('The staged release changed')
+    installed = phone(config)
+    if state.get('pending'):
+        previous = state['pending']['previous']
+        if (not same_install(previous, installed)
+                or previous['preferences_sha256'] != installed['preferences_sha256']):
+            raise ValueError('Previous upgrade changed the installation. Reconcile it before continuing')
+        if not dry_run:
+            state.pop('pending')
+            atomic_json(STATE, state)
+    if not same_install(state['installed'], installed):
+        raise ValueError('The installed release changed. Stage the reviewed package first')
+    background_guard(installed)
+    if dry_run:
+        return 'ready'
+    package = WORK/'candidate.ipa'
+    candidate = state.get('candidate')
+    if not candidate or not package.exists() or candidate['sha256'] != digest(package) or (
+            datetime.fromisoformat(candidate['meta']['expires_at']) - now() <= RENEW_BEFORE
+    ):
+        package = sign(ipa, config)
+        if package_info(package)[0] != manifest['build_version']:
+            raise ValueError('Unexpected signed build')
+        verifier.compare_payload(package, ipa)
+        meta = verifier.inspect_package(package, manifest, APPLE_ROOTS)
+        if datetime.fromisoformat(meta['expires_at']) <= expiry + timedelta(hours=12):
+            raise ValueError('Signing did not extend the installed expiry by at least 12 hours')
+        candidate = {'meta': meta, 'sha256': digest(package)}
+        state['candidate'] = candidate
+        atomic_json(STATE, state)
+    check_calendar(client)
+    installed = phone(config)
+    if not same_install(state['installed'], installed):
+        raise ValueError('The installed release changed during signing')
+    background_guard(installed)
+    state['pending'] = {'previous': installed, 'started_at': now().isoformat()}
+    atomic_json(STATE, state)
+    receipt = phone(config, upgrade=(str(package), installed['build_version'], installed['bundle_path']))
+    after = phone(config)
+    if (after['build_version'] != installed['build_version'] or after['bundle_path'] == installed['bundle_path']
+            or after['preferences_sha256'] != installed['preferences_sha256']
+            or receipt is not None and not same_install(receipt, after)):
+        raise ValueError('Updated build or saved preferences are unconfirmed')
+    state.update(candidate['meta'], installed=after, last_install_at=now().isoformat())
+    del state['pending'], state['candidate']
+    atomic_json(WORK/'last-install.json', {'before': installed, 'after': after, **candidate})
+    return 'installed_verified'
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--stage', nargs=2, type=Path, metavar=('IPA', 'MAC_INVENTORY'))
+    group.add_argument('--check', action='store_true', help='Read-only device readiness check')
+    args = parser.parse_args()
+    os.umask(0o077)
+    WORK.mkdir(mode=0o700, exist_ok=True)
+    with (WORK/'renewal.lock').open('a') as local, LOCK.open('a') as shared:
+        try:
+            fcntl.flock(local, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(shared, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print('Another signing job is running')
+            return
+        state = json.loads(STATE.read_text()) if STATE.exists() else {}
+        config = configuration()
+        if args.stage:
+            stage(*args.stage, state, config)
+            print('Reviewed Arrmada release staged')
+            return
+        if not state:
+            raise ValueError('Stage an installed Arrmada release first')
+        try:
+            status = renew(state, config, args.check)
+        except (Deferred, ProbeError) as error:
+            status = 'deferred'
+            print('Renewal deferred:', error if isinstance(error, Deferred) else 'Household calendar unavailable')
+        except SigningFailed as error:
+            status = 'signing_blocked'
+            state['signing_blocked'] = str(error)
+            print(error)
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+            status = 'needs_attention'
+            print(error if type(error) is ValueError else type(error).__name__)
+        if not args.check:
+            state.update(last_result=status, last_check_at=now().isoformat())
+            atomic_json(STATE, state)
+        print(status)
+        if status in ('signing_blocked', 'needs_attention') or args.check and status != 'ready':
+            raise SystemExit(1)
+
+
+if __name__ == '__main__':
+    main()
