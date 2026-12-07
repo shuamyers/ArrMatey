@@ -5,6 +5,8 @@ import com.dnfapps.arrmatey.mediaserver.client.JellyfinClient
 import com.dnfapps.arrmatey.mediaserver.model.MediaServerIntegration
 import com.dnfapps.arrmatey.mediaserver.model.MediaServerType
 import com.dnfapps.arrmatey.mediaserver.model.MediaType
+import com.dnfapps.arrmatey.monitoring.model.PlaybackStreamDecision
+import com.dnfapps.arrmatey.monitoring.model.PlaybackStreamSession
 import com.dnfapps.networking.NetworkResult
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
@@ -18,6 +20,8 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class JellyfinRepositoryTest {
@@ -34,11 +38,72 @@ class JellyfinRepositoryTest {
 
     private fun createClient(mockEngine: MockEngine): JellyfinClient {
         val httpClient = HttpClient(mockEngine) {
+            expectSuccess = true
             install(ContentNegotiation) {
                 json(Json { ignoreUnknownKeys = true })
             }
         }
         return JellyfinClient(fakeIntegration, httpClient)
+    }
+
+    @Test
+    fun activeStreamsIgnoreIdleSessionsAndClearWhenPlaybackStops() = runTest {
+        var playing = true
+        val mockEngine = MockEngine { request ->
+            assertEquals("/Sessions", request.url.encodedPath)
+            assertEquals("jellyfin-token-456", request.headers["X-Emby-Token"])
+            assertTrue(request.url.parameters.isEmpty())
+            val sessions = if (playing) {
+                """
+                    [
+                      { "Id": "idle", "UserName": "Idle viewer", "NowPlayingItem": null },
+                      {
+                        "Id": "playing", "UserName": "Viewer", "Client": "Swiftfin", "DeviceName": "Apple TV",
+                        "NowPlayingItem": {
+                          "Id": "episode", "Name": "Pilot", "SeriesName": "Example Show",
+                          "Type": "Episode", "RunTimeTicks": 36000000000
+                        },
+                        "PlayState": { "PositionTicks": 9000000000, "IsPaused": true, "PlayMethod": "Transcode" }
+                      }
+                    ]
+                """.trimIndent()
+            } else {
+                """[{ "Id": "playing", "UserName": "Viewer" }]"""
+            }
+            respond(sessions, HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+        }
+        val repository = JellyfinRepository(createClient(mockEngine))
+
+        repository.refreshActiveStreams()
+        val active = assertIs<NetworkResult.Success<List<PlaybackStreamSession>>>(repository.activeStreams.value).data.single()
+        assertEquals("Viewer", active.userDisplayName)
+        assertEquals("Example Show", active.displayTitle)
+        assertEquals("Pilot", active.subtitle)
+        assertEquals("Apple TV", active.device)
+        assertEquals(25, active.progressPercentInt)
+        assertEquals("paused", active.state)
+        assertEquals(PlaybackStreamDecision.Transcode, active.streamDecision)
+        assertFalse(active.canTerminate)
+
+        playing = false
+        repository.refreshActiveStreams()
+        assertEquals(NetworkResult.Success(emptyList()), repository.activeStreams.value)
+    }
+
+    @Test
+    fun activeStreamsStopPollingRejectedCredentials() = runTest {
+        var requests = 0
+        val mockEngine = MockEngine {
+            requests++
+            respond("", HttpStatusCode.Unauthorized)
+        }
+        val repository = JellyfinRepository(createClient(mockEngine))
+
+        repository.refreshActiveStreams()
+        repository.refreshActiveStreams()
+
+        assertEquals(1, requests)
+        assertEquals(401, assertIs<NetworkResult.Error>(repository.activeStreams.value).code)
     }
 
     @Test

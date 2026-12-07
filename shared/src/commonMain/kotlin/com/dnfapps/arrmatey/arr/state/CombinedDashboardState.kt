@@ -55,6 +55,7 @@ import com.dnfapps.arrmatey.seerr.api.model.SeerrMediaStatus
 import com.dnfapps.arrmatey.seerr.api.model.SeerrUser
 import com.dnfapps.arrmatey.seerr.policy.SeerrPermissionPolicy
 import com.dnfapps.arrmatey.tracearr.api.model.TracearrMediaType
+import com.dnfapps.arrmatey.tracearr.api.model.TracearrServerType
 import com.dnfapps.arrmatey.tracearr.api.model.TracearrStreamSession
 import com.dnfapps.arrmatey.tracearr.api.model.TracearrTodayStats
 import com.dnfapps.arrmatey.wol.model.WolDevice
@@ -63,6 +64,14 @@ import kotlinx.datetime.LocalDate
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import kotlin.time.Clock
+
+enum class JellyfinStreamsStatus {
+    Disconnected,
+    Loading,
+    Available,
+    SignInRequired,
+    Unavailable,
+}
 
 sealed interface CombinedDashboardState {
     data object Initial : CombinedDashboardState
@@ -96,6 +105,8 @@ sealed interface CombinedDashboardState {
         val isRefreshing: Boolean = false,
         val isLoadingMoreDiscover: Map<DiscoverCategory, Boolean> = emptyMap(),
         val cardLoadingStates: Map<DashboardCards, Boolean> = emptyMap(),
+        val jellyfinStreams: List<PlaybackStreamSession> = emptyList(),
+        val jellyfinStreamsStatus: JellyfinStreamsStatus = JellyfinStreamsStatus.Disconnected,
     ) : CombinedDashboardState {
         val allRequests: List<MediaRequestPackage>
             get() = seerrInstances.flatMap { inst ->
@@ -127,7 +138,20 @@ sealed interface CombinedDashboardState {
             get() = tracearrStats.flatMap { it.activeStreams }
 
         val playbackActiveStreams: List<PlaybackStreamSession>
-            get() = playbackStats.flatMap { it.activeStreams }
+            get() {
+                val monitoredStreams = playbackStats.flatMap { it.activeStreams }
+                val jellyfinMonitored = monitoredStreams.filter { it.serverType == TracearrServerType.Jellyfin }
+                return monitoredStreams + jellyfinStreams.filterNot { direct ->
+                    jellyfinMonitored.any { monitored ->
+                        direct.username.equals(monitored.username, ignoreCase = true) &&
+                            direct.title.equals(monitored.title, ignoreCase = true) &&
+                            direct.device.equals(monitored.device, ignoreCase = true)
+                    }
+                }
+            }
+
+        val hasPlaybackMonitor: Boolean
+            get() = playbackStats.isNotEmpty() || tracearrStats.isNotEmpty()
 
         val spotlightMedia: List<DiscoverResult>
             get() {

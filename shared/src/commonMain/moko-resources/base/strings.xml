@@ -409,6 +409,10 @@
     <string name="replace_url_with_current">Replace saved URL with current</string>
     <string name="now_playing">Now Playing</string>
     <string name="no_active_streams">No active streams</string>
+    <string name="show_fewer_streams">Show fewer streams</string>
+    <string name="jellyfin_streams_connect">Connect Jellyfin in Settings → Integrations to see who’s watching. Use an administrator account to see everyone.</string>
+    <string name="jellyfin_streams_sign_in">Sign in to Jellyfin again in Settings → Integrations to restore live streams.</string>
+    <string name="jellyfin_streams_unavailable">Jellyfin live streams are temporarily unavailable.</string>
     <string name="streams_label">Streams</string>
 
     <string name="search_results">Search Results</string>

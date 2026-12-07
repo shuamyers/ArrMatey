@@ -47,6 +47,10 @@ class DashboardViewModelS: ObservableObject {
         viewModel.refresh()
     }
 
+    func refreshJellyfinStreams() async {
+        try? await viewModel.refreshJellyfinStreams()
+    }
+
     func toggleEditing() {
         viewModel.toggleEditing()
     }

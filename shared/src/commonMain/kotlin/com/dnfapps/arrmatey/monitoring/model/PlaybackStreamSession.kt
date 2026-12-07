@@ -8,7 +8,7 @@ data class PlaybackStreamSession(
     val sessionKey: String? = null,
     val instanceId: Long,
     val instanceLabel: String,
-    val instanceType: InstanceType,
+    val instanceType: InstanceType?,
     val serverName: String? = null,
     val serverType: TracearrServerType? = null,
     val ratingKey: String? = null,

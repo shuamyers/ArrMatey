@@ -62,7 +62,10 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.dnfapps.arrmatey.arr.api.model.ArrAlbum
 import com.dnfapps.arrmatey.arr.api.model.ArrMedia
 import com.dnfapps.arrmatey.arr.api.model.ArrMovie
@@ -117,6 +120,7 @@ import com.dnfapps.arrmatey.utils.handleWatchClick
 import com.dnfapps.arrmatey.utils.mokoString
 import com.dnfapps.arrmatey.utils.navigationBarBottomInset
 import com.dnfapps.arrmatey.wol.model.WolDevice
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
 import org.koin.compose.viewmodel.koinViewModel
@@ -436,6 +440,19 @@ fun CombinedDashboard(
 
     val textFieldState = rememberTextFieldState(searchQuery)
     val searchBarState = rememberSearchBarState()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val shouldRefreshLiveStreams = DashboardCards.ActiveStreams in cards && !isEditing && searchQuery.isBlank()
+
+    LaunchedEffect(lifecycle, shouldRefreshLiveStreams) {
+        if (shouldRefreshLiveStreams) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                while (true) {
+                    viewModel.refreshJellyfinStreams()
+                    delay(30_000)
+                }
+            }
+        }
+    }
 
     LaunchedEffect(textFieldState.text) {
         discoverViewModel.updateSearchQuery(textFieldState.text.toString())
@@ -677,10 +694,16 @@ fun CombinedDashboard(
                                                         { onNavigateToBazarrTab() }
                                                     }
 
-                                                    DashboardCards.PlaybackOverview,
-                                                    DashboardCards.ActiveStreams,
-                                                    -> {
+                                                    DashboardCards.PlaybackOverview -> {
                                                         { onNavigateToTracearrTab() }
+                                                    }
+
+                                                    DashboardCards.ActiveStreams -> {
+                                                        if (currentState.hasPlaybackMonitor) {
+                                                            { onNavigateToTracearrTab() }
+                                                        } else {
+                                                            null
+                                                        }
                                                     }
 
                                                     DashboardCards.DiscoverFeed -> {
@@ -955,9 +978,13 @@ fun CombinedDashboard(
                     PlaybackStreamDetailsSheet(
                         session = session,
                         onDismissRequest = { selectedPlaybackStreamSession = null },
-                        onTerminateStream = { message ->
-                            viewModel.terminatePlaybackStream(session, message)
-                            selectedPlaybackStreamSession = null
+                        onTerminateStream = if (session.instanceType != null) {
+                            { message ->
+                                viewModel.terminatePlaybackStream(session, message)
+                                selectedPlaybackStreamSession = null
+                            }
+                        } else {
+                            null
                         },
                         onNavigateToDetails = { type, tmdbId ->
                             selectedPlaybackStreamSession = null
@@ -967,9 +994,13 @@ fun CombinedDashboard(
                                 }
                             }
                         },
-                        onNavigateToUser = {
-                            selectedPlaybackStreamSession = null
-                            onNavigateToTracearrUsers()
+                        onNavigateToUser = if (session.instanceType != null) {
+                            {
+                                selectedPlaybackStreamSession = null
+                                onNavigateToTracearrUsers()
+                            }
+                        } else {
+                            null
                         },
                     )
                 }

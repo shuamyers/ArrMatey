@@ -21,6 +21,7 @@ struct DashboardTabContent: View {
     @StateObject private var activityViewModel = ActivityQueueViewModelS()
     @StateObject private var requestsViewModel = RequestsViewModelS()
     @EnvironmentObject private var navigationManager: NavigationManager
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showAddCardSheet = false
     @State private var showHealthSheet = false
     @State private var showSeerrSheet = false
@@ -44,6 +45,15 @@ struct DashboardTabContent: View {
         DashboardCards.allCases.filter { card in
             !viewModel.cards.contains(where: { $0.name == card.name })
         }
+    }
+
+    private var shouldRefreshLiveStreams: Bool {
+        scenePhase == .active &&
+            navigationManager.selectedTab.key == TabItemStandard.dashboard.key &&
+            !navigationManager.showLauncher &&
+            searchQuery.isEmpty &&
+            !viewModel.isEditing &&
+            viewModel.cards.contains(.activeStreams)
     }
 
     var body: some View {
@@ -73,6 +83,13 @@ struct DashboardTabContent: View {
         }
         .navigationTitle(MR.strings().dashboard.localized())
         .navigationBarTitleDisplayMode(.inline)
+        .task(id: shouldRefreshLiveStreams) {
+            guard shouldRefreshLiveStreams else { return }
+            while !Task.isCancelled {
+                await viewModel.refreshJellyfinStreams()
+                try? await Task.sleep(for: .seconds(30))
+            }
+        }
         .searchable(text: $searchQuery, placement: .navigationBarDrawer(displayMode: .always))
         .onChange(of: searchQuery) { _, newValue in
             if !viewModel.isEditing {
@@ -221,7 +238,7 @@ struct DashboardTabContent: View {
         .sheet(item: $selectedPlaybackStreamSession) { session in
             PlaybackStreamDetailsSheet(
                 session: session,
-                onTerminateStream: { message in
+                onTerminateStream: session.instanceType == nil ? nil : { message in
                     viewModel.terminatePlaybackStream(session: session, message: message)
                     selectedPlaybackStreamSession = nil
                 },
@@ -231,7 +248,7 @@ struct DashboardTabContent: View {
                         navigationManager.goToSeerrDetailsOnDashboard(tmdbId: tmdbId, requestType: reqType)
                     }
                 },
-                onNavigateToUser: { _ in
+                onNavigateToUser: session.instanceType == nil ? nil : { _ in
                     selectedPlaybackStreamSession = nil
                     navigationManager.go(to: TracearrRoute.users)
                 }
@@ -329,7 +346,11 @@ struct DashboardTabContent: View {
         case .seerrOverview, .pendingRequests, .pendingIssues: navigationManager.openRequestsTab()
         case .prowlarrOverview: navigationManager.openProwlarrTab()
         case .bazarrOverview: navigationManager.openBazarrTab()
-        case .playbackOverview, .activeStreams: navigationManager.openMonitoringTab()
+        case .playbackOverview: navigationManager.openMonitoringTab()
+        case .activeStreams:
+            if (viewModel.state as? CombinedDashboardStateSuccess)?.hasPlaybackMonitor == true {
+                navigationManager.openMonitoringTab()
+            }
         case .downloadClients: navigationManager.openDownloadsTab()
         case .activityQueue: navigationManager.openActivityTab()
         case .onToday, .upcomingReleases: navigationManager.openScheduleTab()
@@ -1189,6 +1210,7 @@ struct DashboardActiveStreamsSection: View {
     let state: CombinedDashboardStateSuccess
     let isEditing: Bool
     var onItemClick: ((PlaybackStreamSession) -> Void)? = nil
+    @State private var showAllStreams = false
     @EnvironmentObject private var navigationManager: NavigationManager
 
     private var activeStreams: [PlaybackStreamSession] {
@@ -1204,13 +1226,35 @@ struct DashboardActiveStreamsSection: View {
                     .bold()
             }
 
-            if activeStreams.isEmpty {
-                Text(MR.strings().no_active_streams.localized())
+            if let statusMessage {
+                Text(statusMessage)
                     .foregroundColor(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical)
+            }
+
+            if !isEditing && ((state.jellyfinStreamsStatus == .disconnected && !state.hasPlaybackMonitor) ||
+                state.jellyfinStreamsStatus == .signInRequired) {
+                Button(MR.strings().integrations.localized()) {
+                    navigationManager.openSettings()
+                    navigationManager.goInLauncher(to: .integrations)
+                }
+                .frame(maxWidth: .infinity)
+            }
+
+            if activeStreams.isEmpty {
+                if statusMessage == nil {
+                    if state.jellyfinStreamsStatus == .loading {
+                        ProgressView().frame(maxWidth: .infinity).padding(.vertical)
+                    } else {
+                        Text(MR.strings().no_active_streams.localized())
+                            .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical)
+                    }
+                }
             } else {
-                ForEach(activeStreams.prefix(5), id: \.id) { session in
+                ForEach(activeStreams.prefix(showAllStreams ? activeStreams.count : 5), id: \.id) { session in
                     Button(action: {
                         if !isEditing {
                             onItemClick?(session)
@@ -1264,15 +1308,32 @@ struct DashboardActiveStreamsSection: View {
                     .buttonStyle(.plain)
                 }
 
-                if activeStreams.count > 5 {
+                if activeStreams.count > 5 && !isEditing {
                     HStack {
                         Spacer()
-                        Text(MR.strings().additional_items_count.formatted(args: [Int32(activeStreams.count - 5)]))
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                        Button(showAllStreams ? MR.strings().show_fewer_streams.localized() :
+                            MR.strings().additional_items_count.formatted(args: [Int32(activeStreams.count - 5)])) {
+                            showAllStreams.toggle()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption)
+                        .foregroundColor(.accentColor)
                     }
                 }
             }
+        }
+    }
+
+    private var statusMessage: String? {
+        switch state.jellyfinStreamsStatus {
+        case .disconnected where !state.hasPlaybackMonitor:
+            return MR.strings().jellyfin_streams_connect.localized()
+        case .signInRequired:
+            return MR.strings().jellyfin_streams_sign_in.localized()
+        case .unavailable:
+            return MR.strings().jellyfin_streams_unavailable.localized()
+        default:
+            return nil
         }
     }
 

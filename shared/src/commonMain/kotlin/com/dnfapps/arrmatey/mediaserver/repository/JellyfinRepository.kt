@@ -7,7 +7,11 @@ import com.dnfapps.arrmatey.mediaserver.model.MediaServerType
 import com.dnfapps.arrmatey.mediaserver.model.MediaType
 import com.dnfapps.arrmatey.mediaserver.model.UnifiedMediaItem
 import com.dnfapps.arrmatey.mediaserver.model.UnifiedMediaLibrary
+import com.dnfapps.arrmatey.monitoring.model.PlaybackStreamSession
 import com.dnfapps.networking.NetworkResult
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 class JellyfinRepository(
@@ -21,6 +25,24 @@ class JellyfinRepository(
 
     private val userId: String
         get() = integration.userId.orEmpty()
+
+    private val activeStreamsMutex = Mutex()
+    private val _activeStreams = MutableStateFlow<NetworkResult<List<PlaybackStreamSession>>>(NetworkResult.Loading)
+    internal val activeStreams = _activeStreams.asStateFlow()
+
+    internal suspend fun refreshActiveStreams() {
+        if (!activeStreamsMutex.tryLock()) return
+        try {
+            val failure = _activeStreams.value as? NetworkResult.Error
+            // Authentication can only recover when the user replaces the connection.
+            if (failure?.code == 401 || failure?.code == 403) return
+            _activeStreams.value = client.getSessions().map { sessions ->
+                sessions.mapNotNull { it.toPlaybackStream(integration) }
+            }
+        } finally {
+            activeStreamsMutex.unlock()
+        }
+    }
 
     override suspend fun getLibraries(forceRefresh: Boolean): NetworkResult<List<UnifiedMediaLibrary>> {
         if (!forceRefresh) {

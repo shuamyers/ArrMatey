@@ -1,5 +1,6 @@
 package com.dnfapps.arrmatey.mediaserver.client
 
+import com.dnfapps.arrmatey.mediaserver.model.JellyfinSession
 import com.dnfapps.arrmatey.mediaserver.model.MediaBrowserAuthRequest
 import com.dnfapps.arrmatey.mediaserver.model.MediaBrowserAuthResult
 import com.dnfapps.arrmatey.mediaserver.model.MediaBrowserBaseItem
@@ -57,6 +58,11 @@ class JellyfinClient(
     }
 
     suspend fun getUserViews(userId: String): NetworkResult<MediaBrowserItemsResult> = httpClient.safeGet("$baseUrl/Users/$userId/Views") {
+        applyAuthHeaders(this)
+        header("Accept", "application/json")
+    }
+
+    internal suspend fun getSessions(): NetworkResult<List<JellyfinSession>> = httpClient.safeGet("$baseUrl/Sessions") {
         applyAuthHeaders(this)
         header("Accept", "application/json")
     }

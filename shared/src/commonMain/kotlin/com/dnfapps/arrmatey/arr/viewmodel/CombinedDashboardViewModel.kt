@@ -13,6 +13,7 @@ import com.dnfapps.arrmatey.arr.state.CombinedDashboardState
 import com.dnfapps.arrmatey.arr.state.DashboardCalendarItem
 import com.dnfapps.arrmatey.arr.state.DownloadClientDashboardState
 import com.dnfapps.arrmatey.arr.state.InstanceNetworkStatus
+import com.dnfapps.arrmatey.arr.state.JellyfinStreamsStatus
 import com.dnfapps.arrmatey.arr.state.NetworkStatusState
 import com.dnfapps.arrmatey.arr.state.PlaybackDashboardState
 import com.dnfapps.arrmatey.arr.state.ProwlarrDashboardState
@@ -40,8 +41,10 @@ import com.dnfapps.arrmatey.instances.repository.PlaybackMonitoringRepository
 import com.dnfapps.arrmatey.instances.repository.ProwlarrInstanceRepository
 import com.dnfapps.arrmatey.instances.repository.SeerrInstanceRepository
 import com.dnfapps.arrmatey.instances.repository.TracearrRepository
+import com.dnfapps.arrmatey.mediaserver.model.MediaServerType
 import com.dnfapps.arrmatey.mediaserver.model.MediaType
 import com.dnfapps.arrmatey.mediaserver.model.UnifiedMediaItem
+import com.dnfapps.arrmatey.mediaserver.repository.JellyfinRepository
 import com.dnfapps.arrmatey.mediaserver.repository.MediaServerManager
 import com.dnfapps.arrmatey.mediaserver.repository.MediaServerRepository
 import com.dnfapps.arrmatey.model.OperationStatus
@@ -54,6 +57,7 @@ import com.dnfapps.arrmatey.wol.model.WolDevice
 import com.dnfapps.arrmatey.wol.repository.WolDeviceRepository
 import com.dnfapps.arrmatey.wol.sendWolPacket
 import com.dnfapps.networking.NetworkResult
+import com.dnfapps.networking.asSuccess
 import dev.shivathapaa.logger.api.Logger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -324,6 +328,14 @@ class CombinedDashboardViewModel(
                 initialValue = emptyList(),
             )
 
+    private val jellyfinStreamsFlow =
+        mediaServerManager?.activeRepositories
+            ?.map { repositories -> repositories.filterIsInstance<JellyfinRepository>().firstOrNull() }
+            ?.distinctUntilChanged()
+            ?.flatMapLatest { repo ->
+                repo?.activeStreams ?: flowOf<NetworkResult<List<PlaybackStreamSession>>?>(null)
+            } ?: flowOf(null)
+
     private val downloadsFlow =
         downloadQueueService.allTransfers
             .debounce(500.milliseconds)
@@ -554,6 +566,7 @@ class CombinedDashboardViewModel(
                     _cardLoadingStates,
                     _continueWatching,
                     mediaServerManager?.activeRepositories ?: MutableStateFlow(emptyList<MediaServerRepository>()),
+                    jellyfinStreamsFlow,
                 ),
             ) { args ->
                 @Suppress("UNCHECKED_CAST")
@@ -628,6 +641,9 @@ class CombinedDashboardViewModel(
                 @Suppress("UNCHECKED_CAST")
                 val activeMediaServers = (args[23] as? List<MediaServerRepository>) ?: emptyList()
 
+                @Suppress("UNCHECKED_CAST")
+                val jellyfinStreams = args[24] as? NetworkResult<List<PlaybackStreamSession>>
+
                 val serverItems = mediaServerManager?.allMediaServerItems?.value ?: emptyList()
                 val arrLibs = instances.flatMap { it.library }
                 val libraryIndex = DiscoverLibraryIndex(arrLibs)
@@ -673,6 +689,16 @@ class CombinedDashboardViewModel(
                     isRefreshing = refreshing,
                     isLoadingMoreDiscover = isDiscoverLoadingMore,
                     cardLoadingStates = cardLoadingStates,
+                    jellyfinStreams = jellyfinStreams?.asSuccess()?.data.orEmpty(),
+                    jellyfinStreamsStatus = when (jellyfinStreams) {
+                        null -> JellyfinStreamsStatus.Disconnected
+                        NetworkResult.Loading -> JellyfinStreamsStatus.Loading
+                        is NetworkResult.Success -> JellyfinStreamsStatus.Available
+                        is NetworkResult.Error -> when (jellyfinStreams.code) {
+                            401, 403 -> JellyfinStreamsStatus.SignInRequired
+                            else -> JellyfinStreamsStatus.Unavailable
+                        }
+                    },
                 )
             }.collect { newState ->
                 _state.value = newState
@@ -1289,6 +1315,12 @@ class CombinedDashboardViewModel(
         }
     }
 
+    suspend fun refreshJellyfinStreams() {
+        if (DashboardCards.ActiveStreams !in cards.value) return
+        val repo = mediaServerManager?.getRepository(MediaServerType.Jellyfin) as? JellyfinRepository
+        repo?.refreshActiveStreams()
+    }
+
     private suspend fun refreshDownloadClientsData(visibleCards: Set<DashboardCards>) {
         if (DashboardCards.DownloadClients in visibleCards) {
             setCardsLoading(setOf(DashboardCards.DownloadClients), true)
@@ -1339,6 +1371,7 @@ class CombinedDashboardViewModel(
                     launch { refreshProwlarrData(visible) }
                     launch { refreshBazarrData(visible) }
                     launch { refreshPlaybackData(visible) }
+                    launch { refreshJellyfinStreams() }
                     launch { refreshDownloadClientsData(visible) }
                     launch { refreshContinueWatchingData(visible) }
                 }
@@ -1464,6 +1497,7 @@ class CombinedDashboardViewModel(
     }
 
     fun terminatePlaybackStream(session: PlaybackStreamSession, message: String? = null) {
+        if (session.instanceType == null) return
         viewModelScope.launch {
             val repo = instanceManager.getAllPlaybackMonitoringRepositories().find { it.instance.id == session.instanceId }
             repo?.terminatePlaybackStream(sessionId = session.sessionId, message = message)

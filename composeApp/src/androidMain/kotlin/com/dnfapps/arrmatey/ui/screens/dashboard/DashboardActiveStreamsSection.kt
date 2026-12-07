@@ -17,10 +17,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -29,6 +35,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.dnfapps.arrmatey.arr.state.CombinedDashboardState
+import com.dnfapps.arrmatey.arr.state.JellyfinStreamsStatus
 import com.dnfapps.arrmatey.entensions.bullet
 import com.dnfapps.arrmatey.monitoring.model.PlaybackStreamSession
 import com.dnfapps.arrmatey.shared.*
@@ -44,6 +51,7 @@ fun DashboardActiveStreamsSection(
     enabled: Boolean = true,
     onItemClick: (PlaybackStreamSession) -> Unit = {},
 ) {
+    var showAllStreams by rememberSaveable { mutableStateOf(false) }
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
@@ -54,7 +62,13 @@ fun DashboardActiveStreamsSection(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
     ) {
         val streams = state.playbackActiveStreams
-        val hasMonitoringInstances = state.playbackStats.isNotEmpty() || state.tracearrStats.isNotEmpty()
+        val statusMessage = when (state.jellyfinStreamsStatus) {
+            JellyfinStreamsStatus.Disconnected ->
+                MR.strings.jellyfin_streams_connect.takeUnless { state.hasPlaybackMonitor }
+            JellyfinStreamsStatus.SignInRequired -> MR.strings.jellyfin_streams_sign_in
+            JellyfinStreamsStatus.Unavailable -> MR.strings.jellyfin_streams_unavailable
+            else -> null
+        }
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -73,9 +87,9 @@ fun DashboardActiveStreamsSection(
                 )
             }
 
-            if (!hasMonitoringInstances) {
+            if (statusMessage != null) {
                 Text(
-                    text = mokoString(MR.strings.no_type_instances_message, mokoString(MR.strings.monitoring)),
+                    text = mokoString(statusMessage),
                     modifier =
                     Modifier
                         .fillMaxWidth()
@@ -84,7 +98,10 @@ fun DashboardActiveStreamsSection(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                 )
-            } else if (streams.isEmpty()) {
+            }
+            if (streams.isEmpty() && state.jellyfinStreamsStatus == JellyfinStreamsStatus.Loading) {
+                CircularProgressIndicator(modifier = Modifier.align(Alignment.CenterHorizontally).size(24.dp))
+            } else if (streams.isEmpty() && statusMessage == null) {
                 Text(
                     text = mokoString(MR.strings.no_active_streams),
                     modifier =
@@ -95,8 +112,10 @@ fun DashboardActiveStreamsSection(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                 )
-            } else {
-                streams.take(5).forEach { session ->
+            }
+            if (streams.isNotEmpty()) {
+                val visibleStreams = if (showAllStreams) streams else streams.take(5)
+                visibleStreams.forEach { session ->
                     val displayTitle = session.grandparentTitle?.takeIf { it.isNotBlank() } ?: session.displayTitle.ifBlank { mokoString(MR.strings.unknown) }
                     val subtitle = session.subtitle
 
@@ -116,7 +135,7 @@ fun DashboardActiveStreamsSection(
                                             session.serverName,
                                         )
                                     } else {
-                                        session.instanceType.associatedColor
+                                        session.instanceType?.associatedColor ?: MaterialTheme.colorScheme.primary
                                     },
                                 ),
                         )
@@ -154,6 +173,11 @@ fun DashboardActiveStreamsSection(
                                     if (!stateStr.isNullOrBlank()) {
                                         if (isNotEmpty()) bullet()
                                         append(stateStr)
+                                    }
+                                    val device = session.device ?: session.player
+                                    if (session.instanceType == null && !device.isNullOrBlank()) {
+                                        if (isNotEmpty()) bullet()
+                                        append(device)
                                     }
                                     val quality = session.qualityProfile ?: session.videoResolution
                                     if (!quality.isNullOrBlank()) {
@@ -206,15 +230,20 @@ fun DashboardActiveStreamsSection(
                     }
                 }
 
-                if (streams.size > 5) {
-                    Text(
-                        mokoString(
-                            MR.strings.additional_items_count,
-                            streams.size - 5,
-                        ),
-                        style = MaterialTheme.typography.labelSmall,
+                if (streams.size > 5 && !isEditing) {
+                    TextButton(
+                        onClick = { showAllStreams = !showAllStreams },
+                        enabled = enabled,
                         modifier = Modifier.align(Alignment.End),
-                    )
+                    ) {
+                        Text(
+                            if (showAllStreams) {
+                                mokoString(MR.strings.show_fewer_streams)
+                            } else {
+                                mokoString(MR.strings.additional_items_count, streams.size - 5)
+                            },
+                        )
+                    }
                 }
             }
         }
