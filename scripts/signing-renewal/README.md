@@ -3,8 +3,9 @@
 The home signer checks the installed, reviewed Arrmada release hourly and renews it when its
 provisioning profile has five days left. The iPhone needs to be reachable on home Wi-Fi.
 Open Arrmada and return to the Home Screen once after installing a new build. This gives the server
-a matching-build background receipt. A later foreground session prevents the upgrade until the app
-returns to the background.
+a matching-build background receipt. A later foreground session delays the upgrade until the app
+returns to the background. If the app stopped while open, that receipt stays stale, so the job
+ignores it at night (00:00–05:00) with 72 hours left, and at any hour with 24 hours left.
 
 The Arrmada service keeps its own package, state, and helper. It uses the same Apple signing lock,
 device pairing, and Home Assistant calendar guard as the existing household jobs. It verifies the
@@ -45,6 +46,13 @@ systemctl enable --now arrmada-renewal.timer
 `--check` confirms the installed package and the iPhone's background receipt without contacting
 Apple or installing anything. `systemctl start arrmada-renewal.service` runs a normal due check.
 Inspect `/var/lib/arrmada-renewal/status.json` and `last-install.json` for the recorded profile expiry
-and upgrade result. If Apple signing fails, the job pauses until the private signing log is reviewed
-and the recorded `signing_blocked` field is cleared. Ambiguous upgrades require reconciliation
+and upgrade result. If the network fails during signing, the job retries after 3, 6, then 12 hours.
+If Apple signing fails for any other reason, the job pauses until the private signing log is reviewed
+and the recorded `signing_blocked` field is cleared. A stopped job, or one still waiting with 24 hours
+left, sends a phone alert through Home Assistant at most once a day, outside 23:00–07:00 and
+Shabbat/Yom Tov. Ambiguous upgrades require reconciliation
 unless fresh device inventory proves the previous installation is intact.
+
+## Tests
+
+`python3 test_renew.py` runs offline with stand-ins for the household modules, Apple, and the iPhone.

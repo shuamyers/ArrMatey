@@ -27,7 +27,11 @@ async fn run(stage: &mut i32) -> Result<()> {
     };
     let package = match (mode.as_str(), rest) {
         ("inventory", []) => None,
-        ("upgrade", [ipa, build, previous_path]) => Some((ipa, build, previous_path)),
+        ("upgrade", [ipa, build, previous_path]) => Some((ipa, build, previous_path, false)),
+        // Close to expiry, the server may ignore a stale "in use" receipt.
+        ("upgrade", [ipa, build, previous_path, flag]) if flag == "ignore-receipt" => {
+            Some((ipa, build, previous_path, true))
+        }
         _ => return Err("Invalid command arguments".into()),
     };
     let mut pairing = RpPairingFile::read_from_file(pairing_path).await?;
@@ -49,11 +53,12 @@ async fn run(stage: &mut i32) -> Result<()> {
     let house = HouseArrestClient::connect_rsd(&mut handle, &mut handshake).await?;
     let mut afc = house.vend_container(bundle).await?;
     let mut lifecycle = read_lifecycle(&mut afc).await;
-    if let Some((ipa, build, previous_path)) = package {
+    if let Some((ipa, build, previous_path, ignore_receipt)) = package {
         if app.get("CFBundleVersion").and_then(|v| v.as_string()) != Some(build)
             || app.get("Path").and_then(|v| v.as_string()) != Some(previous_path)
-            || lifecycle["build"].as_str() != Some(build)
-            || lifecycle["backgrounded"].as_bool() != Some(true)
+            || (!ignore_receipt
+                && (lifecycle["build"].as_str() != Some(build)
+                    || lifecycle["backgrounded"].as_bool() != Some(true)))
         {
             return Err("Installed release or background status changed before upgrade".into());
         }

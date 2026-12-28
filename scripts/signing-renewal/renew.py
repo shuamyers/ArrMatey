@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import plistlib
 import pwd
+import re
 import shutil
 import subprocess
 import tempfile
@@ -18,16 +19,27 @@ import zipfile
 
 import inspect_package as verifier
 from morning_probe import HAClient, ProbeError, calendar_guard
-from renew_signing import atomic_json
+from renew_signing import atomic_json, is_night, quiet_hours
 
 WORK = Path(os.environ.get('STATE_DIRECTORY', '/var/lib/arrmada-renewal'))
 STATE = WORK / 'status.json'
 CONFIG = Path(os.environ.get('ARRMADA_RENEWAL_CONFIG', '/etc/arrmada-renewal.json'))
 RENEW_BEFORE = timedelta(hours=120)
+# A stale "in use" receipt must not hold the renewal until the app can no longer open.
+NIGHT_OVERRIDE = timedelta(hours=72)
+ALWAYS_OVERRIDE = timedelta(hours=24)
+ALERT_BEFORE = timedelta(hours=24)
+NETWORK_ERROR = re.compile(r'error sending request|error trying to connect|operation timed out|dns error'
+                           r'|connection (?:refused|reset)', re.I)
+REFUSAL = re.compile(r'\b(?:401|403|429)\b|too many|locked|password|credential|unauthori[sz]ed|forbidden', re.I)
 
 
 class Deferred(Exception):
     """The next scheduled check can proceed when the phone becomes available."""
+
+
+class SigningRetry(Deferred):
+    """The network failed before Apple answered. Try again after a growing pause."""
 
 
 class SigningFailed(Exception):
@@ -113,6 +125,18 @@ def phone(config, upgrade=None):
     return data
 
 
+def network_failure(log):
+    """Only the signer's final error counts, and any sign of a refusal keeps the job stopped."""
+    errors = [line for line in log.splitlines() if line.startswith('Error:')]
+    return bool(errors and NETWORK_ERROR.search(errors[-1]) and not REFUSAL.search(errors[-1]))
+
+
+def schedule_retry(state):
+    failures = state.get('signing_retry', {}).get('failures', 0) + 1
+    pause = timedelta(hours=min(3 * 2 ** (failures - 1), 12))
+    state['signing_retry'] = {'failures': failures, 'after': (now() + pause).isoformat()}
+
+
 def sign(ipa, config):
     accounts = api(config, 'accounts')
     matches = [a for a in accounts.values() if a.get('team_id') == config['team_id']]
@@ -138,6 +162,8 @@ def sign(ipa, config):
             except subprocess.TimeoutExpired as error:
                 raise SigningFailed('Apple signing timed out. Inspect signing.log before resuming') from error
         if result.returncode:
+            if network_failure((WORK/'signing.log').read_text(errors='replace')):
+                raise SigningRetry('Signing could not reach the network')
             raise SigningFailed('Apple signing failed. Inspect signing.log before resuming')
         temporary = WORK/'candidate.tmp'
         with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as signed, temporary.open('wb') as output:
@@ -150,10 +176,15 @@ def same_install(left, right):
     return all(left[key] == right[key] for key in ('build_version', 'bundle_path', 'container_path'))
 
 
-def background_guard(installed):
+def background_guard(installed, expiry):
+    """Return whether the upgrade has to ignore the receipt because expiry is close."""
     receipt = installed.get('lifecycle') or {}
-    if receipt.get('build') != installed['build_version'] or receipt.get('backgrounded') is not True:
-        raise Deferred('Open Arrmada once and return to the Home Screen before automatic renewal')
+    if receipt.get('build') == installed['build_version'] and receipt.get('backgrounded') is True:
+        return False
+    left = expiry - now()
+    if left <= ALWAYS_OVERRIDE or left <= NIGHT_OVERRIDE and is_night(now()):
+        return True
+    raise Deferred('Arrmada last reported being in use. Waiting for it to close, or for the override near expiry')
 
 
 def stage(ipa, mac_inventory, state, config):
@@ -186,6 +217,9 @@ def renew(state, config, dry_run):
     expiry = datetime.fromisoformat(state['expires_at'])
     if not dry_run and not state.get('pending') and expiry - now() > RENEW_BEFORE:
         return 'not_due'
+    retry = state.get('signing_retry')
+    if not dry_run and retry and now() < datetime.fromisoformat(retry['after']):
+        return 'waiting_to_retry_signing'
     if not dry_run:
         # Use the same calendar protection as the existing iPhone renewal.
         client = HAClient(Path(config['calendar_token_file']).read_text().strip())
@@ -205,7 +239,7 @@ def renew(state, config, dry_run):
             atomic_json(STATE, state)
     if not same_install(state['installed'], installed):
         raise ValueError('The installed release changed. Stage the reviewed package first')
-    background_guard(installed)
+    background_guard(installed, expiry)
     if dry_run:
         return 'ready'
     package = WORK/'candidate.ipa'
@@ -222,15 +256,17 @@ def renew(state, config, dry_run):
             raise ValueError('Signing did not extend the installed expiry by at least 12 hours')
         candidate = {'meta': meta, 'sha256': digest(package)}
         state['candidate'] = candidate
+        state.pop('signing_retry', None)
         atomic_json(STATE, state)
     check_calendar(client)
     installed = phone(config)
     if not same_install(state['installed'], installed):
         raise ValueError('The installed release changed during signing')
-    background_guard(installed)
+    override = background_guard(installed, expiry)
     state['pending'] = {'previous': installed, 'started_at': now().isoformat()}
     atomic_json(STATE, state)
-    receipt = phone(config, upgrade=(str(package), installed['build_version'], installed['bundle_path']))
+    receipt = phone(config, upgrade=(str(package), installed['build_version'], installed['bundle_path'],
+                                     *(['ignore-receipt'] if override else [])))
     after = phone(config)
     if (after['build_version'] != installed['build_version'] or after['bundle_path'] == installed['bundle_path']
             or after['preferences_sha256'] != installed['preferences_sha256']
@@ -238,8 +274,37 @@ def renew(state, config, dry_run):
         raise ValueError('Updated build or saved preferences are unconfirmed')
     state.update(candidate['meta'], installed=after, last_install_at=now().isoformat())
     del state['pending'], state['candidate']
+    state.pop('alerted_at', None)
     atomic_json(WORK/'last-install.json', {'before': installed, 'after': after, **candidate})
     return 'installed_verified'
+
+
+def alert(state, status, config):
+    """Tell the owner before the app stops opening, at most once a day."""
+    urgent = datetime.fromisoformat(state['expires_at']) - now() <= ALERT_BEFORE
+    stopped = status in ('signing_blocked', 'needs_attention')
+    if status in ('not_due', 'installed_verified') or not (stopped or urgent) or quiet_hours(now()):
+        return
+    if state.get('signing_blocked', '').startswith('Home Assistant returned HTTP'):
+        return  # Repeating a refused Home Assistant login could ban the server.
+    if state.get('alerted_at') and now() - datetime.fromisoformat(state['alerted_at']) < timedelta(hours=24):
+        return
+    action = ('The automatic renewal stopped and needs a repair. Ask Claude to fix Arrmada signing.' if stopped
+              else 'Keep the iPhone unlocked on home Wi-Fi for a while; the server retries every hour.')
+    try:
+        client = HAClient(Path(config['calendar_token_file']).read_text().strip())
+        calendar_guard(client)  # No alerts on Shabbat or Yom Tov.
+        client._request('POST', '/api/services/notify/' + config.get('notify_service', 'mobile_app_shuas_iphone_app'), {
+            'message': 'Arrmada signing expires ' + state['expires_at'][:16].replace('T', ' ') + ' UTC. ' + action,
+            'data': {'tag': 'arrmada-signing-renewal'}})
+    except ProbeError as error:
+        print('Alert not sent')
+        if not re.search(r'HTTP (?:401|403|429)', str(error)):
+            return
+    except OSError:
+        print('Alert not sent')
+        return
+    state['alerted_at'] = now().isoformat()
 
 
 def main():
@@ -269,6 +334,8 @@ def main():
             status = renew(state, config, args.check)
         except (Deferred, ProbeError) as error:
             status = 'deferred'
+            if isinstance(error, SigningRetry):
+                schedule_retry(state)
             print('Renewal deferred:', error if isinstance(error, Deferred) else 'Household calendar unavailable')
         except SigningFailed as error:
             status = 'signing_blocked'
@@ -279,6 +346,8 @@ def main():
             print(error if type(error) is ValueError else type(error).__name__)
         if not args.check:
             state.update(last_result=status, last_check_at=now().isoformat())
+            atomic_json(STATE, state)
+            alert(state, status, config)
             atomic_json(STATE, state)
         print(status)
         if status in ('signing_blocked', 'needs_attention') or args.check and status != 'ready':
