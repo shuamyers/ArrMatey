@@ -132,7 +132,10 @@ class RenewTests(unittest.TestCase):
 
     def test_only_network_errors_are_retryable(self):
         self.assertTrue(renew.network_failure(ANISETTE))
-        for log in ('', 'operation timed out', 'Error: SRP login failed: 403', 'Error: Account locked',
+        self.assertTrue(renew.network_failure('Error: Anisette error: Invalid argument anisette server returned HTTP 503 '
+                                              'Service Unavailable; please try again later\n'))
+        for log in ('', 'operation timed out', 'Error: anisette server returned HTTP 429',
+                    'Error: Apple returned HTTP 503', 'Error: SRP login failed: 403', 'Error: Account locked',
                     'Error: error sending request: HTTP 429 Too Many Requests',
                     ANISETTE + 'Error: Apple returned 8220 no devices'):
             with self.subTest(log=log):

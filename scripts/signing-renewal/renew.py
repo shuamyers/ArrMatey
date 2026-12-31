@@ -30,7 +30,7 @@ NIGHT_OVERRIDE = timedelta(hours=72)
 ALWAYS_OVERRIDE = timedelta(hours=24)
 ALERT_BEFORE = timedelta(hours=24)
 NETWORK_ERROR = re.compile(r'error sending request|error trying to connect|operation timed out|dns error'
-                           r'|connection (?:refused|reset)', re.I)
+                           r'|connection (?:refused|reset)|anisette server returned HTTP 5\d\d', re.I)
 REFUSAL = re.compile(r'\b(?:401|403|429)\b|too many|locked|password|credential|unauthori[sz]ed|forbidden', re.I)
 
 
